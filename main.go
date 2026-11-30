@@ -7,12 +7,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
+	"text/tabwriter"
 	"time"
 )
 
@@ -29,7 +31,10 @@ Run inside a clone of your coordination repo:
       -timeout 1h       kill the agent after this long
   cluster ls                          list tasks by state
   cluster cancel <id>                 cancel a queued or running task
+  cluster workers                     list workers and what they're running
+  cluster archive [-older 168h]       remove old finished tasks from the tree (history keeps them)
   cluster work [-config path]         run a worker (use a clone dedicated to it)
+  cluster relay [-addr :8080]         run a doorbell server (see README: Faster than polling)
 `
 
 func main() {
@@ -45,6 +50,12 @@ func main() {
 		err = cmdLs()
 	case "cancel":
 		err = cmdCancel(os.Args[2:])
+	case "workers":
+		err = cmdWorkers()
+	case "archive":
+		err = cmdArchive(os.Args[2:])
+	case "relay":
+		err = cmdRelay(os.Args[2:])
 	case "work":
 		err = cmdWork(os.Args[2:])
 	default:
@@ -157,7 +168,7 @@ func cmdLs() error {
 			line := fmt.Sprintf("%-9s %s", d, id)
 			if d == "running" {
 				if l, err := r.lease(id); err == nil {
-					line += fmt.Sprintf("  (%s, lease until %s)", l.Worker, l.Until.Local().Format("Jan 2 15:04"))
+					line += fmt.Sprintf("  (%s, attempt %d, lease until %s)", l.Worker, l.Attempt, l.Until.Local().Format("Jan 2 15:04"))
 				}
 			}
 			fmt.Println(line)
@@ -235,4 +246,111 @@ func cmdWork(args []string) error {
 	defer stop()
 	fmt.Fprintf(os.Stderr, "cluster: worker %s, labels %v, %d slot(s), polling every %s\n", w.cfg.Name, w.cfg.Labels, w.cfg.Slots, w.poll)
 	return w.Run(ctx)
+}
+
+func cmdWorkers() error {
+	r, err := openRepo(".")
+	if err != nil {
+		return err
+	}
+	ws, err := r.workers()
+	if err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "WORKER\tSEEN\tSLOTS\tRUNNING\tLABELS")
+	for _, w := range ws {
+		seen := "?"
+		if at, err := time.Parse(time.RFC3339, w["at"]); err == nil {
+			seen = time.Since(at).Round(time.Second).String() + " ago"
+			if time.Since(at) > 3*heartbeatEvery {
+				seen += " (silent)"
+			}
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", w["worker"], seen, w["slots"], w["running"], w["labels"])
+	}
+	return tw.Flush()
+}
+
+func cmdArchive(args []string) error {
+	fs := flag.NewFlagSet("archive", flag.ContinueOnError)
+	older := fs.Duration("older", 7*24*time.Hour, "archive tasks finished longer ago than this")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	r, err := humanRepo()
+	if err != nil {
+		return err
+	}
+	n, err := archiveTasks(r, *older, time.Now())
+	if err == nil {
+		fmt.Printf("archived %d tasks\n", n)
+	}
+	return err
+}
+
+// archiveTasks removes finished tasks older than age from the tree, keeping any a pending task needs.
+func archiveTasks(r *Repo, age time.Duration, now time.Time) (int, error) {
+	finished := []string{"done", "failed", "cancelled"}
+	n := 0
+	_, err := r.txn(func() (string, error) {
+		n = 0
+		out, err := r.git(append([]string{"log", "--format=%x00%ct", "--name-only", "--"}, finished...)...)
+		if err != nil {
+			return "", err
+		}
+		changed := map[string]int64{} // path -> when it last changed (log runs newest first)
+		var ts int64
+		for _, l := range lines(out) {
+			if t, ok := strings.CutPrefix(l, "\x00"); ok {
+				ts, _ = strconv.ParseInt(t, 10, 64)
+			} else if _, ok := changed[l]; !ok {
+				changed[l] = ts
+			}
+		}
+		needed := map[string]bool{}
+		for _, d := range []string{"queue", "running"} {
+			for _, id := range r.list(d) {
+				if data, err := r.read(d + "/" + id + ".md"); err == nil {
+					if t, err := parseTask(id, data); err == nil {
+						for _, need := range t.Needs {
+							needed[need] = true
+						}
+					}
+				}
+			}
+		}
+		for _, d := range finished {
+			for _, id := range r.list(d) {
+				at, ok := changed[d+"/"+id+".md"]
+				if !ok || needed[id] || now.Sub(time.Unix(at, 0)) < age {
+					continue
+				}
+				for _, p := range []string{d + "/" + id + ".md", d + "/" + id + ".log"} {
+					if r.exists(p) {
+						if err := r.remove(p); err != nil {
+							return "", err
+						}
+					}
+				}
+				n++
+			}
+		}
+		if n == 0 {
+			return "", nil
+		}
+		return fmt.Sprintf("archive %d finished tasks", n), nil
+	})
+	return n, err
+}
+
+func cmdRelay(args []string) error {
+	fs := flag.NewFlagSet("relay", flag.ContinueOnError)
+	addr := fs.String("addr", ":8080", "listen address")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "cluster: relay listening on %s\n", *addr)
+	srv := &http.Server{Addr: *addr, Handler: &relay{}, ReadHeaderTimeout: 10 * time.Second}
+	return srv.ListenAndServe()
 }

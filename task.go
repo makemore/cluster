@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -19,13 +20,18 @@ type Task struct {
 }
 
 // Lease records who is running a task and until when; past Until, anyone may take it over.
+// Attempt counts claims, so a task that keeps killing its workers is eventually given up on.
 type Lease struct {
-	Worker string
-	Until  time.Time
+	Worker  string
+	Until   time.Time
+	Attempt int
 }
 
 // leaseGrace is how long past a task's timeout a dead worker's lease is honoured.
 const leaseGrace = 5 * time.Minute
+
+// maxAttempts is how many workers may vanish mid-task before the task is failed.
+const maxAttempts = 3
 
 func parseFields(s string) map[string]string {
 	m := map[string]string{}
@@ -112,9 +118,13 @@ func parseLease(data []byte) (Lease, error) {
 	if err != nil || f["worker"] == "" {
 		return Lease{}, fmt.Errorf("bad lease")
 	}
-	return Lease{Worker: f["worker"], Until: until}, nil
+	attempt, err := strconv.Atoi(f["attempt"])
+	if err != nil || attempt < 1 {
+		attempt = 1
+	}
+	return Lease{Worker: f["worker"], Until: until, Attempt: attempt}, nil
 }
 
 func (l Lease) Format() []byte {
-	return []byte(fmt.Sprintf("worker: %s\nuntil: %s\n", l.Worker, l.Until.UTC().Format(time.RFC3339)))
+	return []byte(fmt.Sprintf("worker: %s\nuntil: %s\nattempt: %d\n", l.Worker, l.Until.UTC().Format(time.RFC3339), max(l.Attempt, 1)))
 }

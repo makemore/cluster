@@ -1,7 +1,10 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -41,6 +44,12 @@ func fakeHarness() {
 	prompt := os.Args[len(os.Args)-1]
 	fmt.Println("ran:", prompt)
 	switch {
+	case strings.Contains(prompt, "show needs"):
+		entries, _ := os.ReadDir(os.Getenv("CLUSTER_NEEDS_DIR"))
+		for _, e := range entries {
+			b, _ := os.ReadFile(filepath.Join(os.Getenv("CLUSTER_NEEDS_DIR"), e.Name()))
+			fmt.Printf("%s: %s", e.Name(), b)
+		}
 	case strings.Contains(prompt, "fail"):
 		os.Exit(1)
 	case strings.Contains(prompt, "sleep"):
@@ -352,7 +361,7 @@ func TestExpiredLeaseIsReclaimed(t *testing.T) {
 	}
 	// The dead worker's machine vanished long ago.
 	if _, err := f.human.txn(func() (string, error) {
-		return "age lease", f.human.write("running/"+id+".lease", Lease{"dead", time.Now().Add(-time.Minute)}.Format())
+		return "age lease", f.human.write("running/"+id+".lease", Lease{"dead", time.Now().Add(-time.Minute), 1}.Format())
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -366,17 +375,198 @@ func TestExpiredLeaseIsReclaimed(t *testing.T) {
 	}
 }
 
-func TestRestartRequeuesOwnTasks(t *testing.T) {
+func TestRestartAfterCrashRetriesAsNextAttempt(t *testing.T) {
 	f := newFixture(t)
 	id := f.add("say hi")
 	if task, _ := f.worker("w", Config{}).claimNext(); task == nil {
 		t.Fatal("claim failed")
 	}
-	if err := f.worker("w", Config{}).recover(); err != nil {
+	again := f.worker("w", Config{})
+	if err := again.recover(); err != nil {
+		t.Fatal(err)
+	}
+	if task, _ := again.claimNext(); task == nil {
+		t.Fatal("restarted worker did not pick its task back up")
+	}
+	if l, _ := again.repo.lease(id); l.Attempt != 2 {
+		t.Fatalf("attempt = %d, want 2", l.Attempt)
+	}
+}
+
+func TestGracefulShutdownRequeues(t *testing.T) {
+	f := newFixture(t)
+	id := f.add("sleep a while")
+	w := f.worker("w", Config{})
+	w.Tick()
+	w.beatNow(t)
+	if err := w.shutdown(); err != nil {
 		t.Fatal(err)
 	}
 	if s := f.state(id); s != "queue" {
 		t.Fatalf("%s is %s", id, s)
+	}
+	if ws, _ := f.human.workers(); len(ws) != 0 {
+		t.Fatalf("heartbeat left behind: %v", ws)
+	}
+}
+
+func TestTaskThatKeepsKillingWorkersIsFailed(t *testing.T) {
+	f := newFixture(t)
+	id := f.add("say hi")
+	for i := 1; i <= maxAttempts; i++ {
+		w := f.worker("doomed", Config{})
+		w.recover() // the previous "doomed" crashed
+		if task, _ := w.claimNext(); task == nil {
+			t.Fatalf("attempt %d not claimed", i)
+		}
+	}
+	w := f.worker("doomed", Config{})
+	w.recover()
+	if task, _ := w.claimNext(); task != nil {
+		t.Fatal("claimed a task past maxAttempts")
+	}
+	if s := f.state(id); s != "failed" {
+		t.Fatalf("%s is %s", id, s)
+	}
+	if log, _ := f.human.read("failed/" + id + ".log"); !strings.Contains(string(log), "gave up") {
+		t.Fatalf("log = %q", log)
+	}
+}
+
+func (w *Worker) beatNow(t *testing.T) {
+	t.Helper()
+	w.lastBeat = time.Time{}
+	w.heartbeat()
+}
+
+func TestHeartbeats(t *testing.T) {
+	f := newFixture(t)
+	if ws, err := f.human.workers(); err != nil || len(ws) != 0 {
+		t.Fatalf("workers on a fresh repo: %v %v", ws, err)
+	}
+	id := f.add("sleep a while")
+	w := f.worker("box-1", Config{Labels: []string{"gpu"}})
+	w.Tick()
+	w.beatNow(t)
+	ws, err := f.human.workers()
+	if err != nil || len(ws) != 1 {
+		t.Fatalf("workers = %v %v", ws, err)
+	}
+	if ws[0]["worker"] != "box-1" || ws[0]["running"] != id || !strings.Contains(ws[0]["labels"], "gpu") {
+		t.Fatalf("status = %v", ws[0])
+	}
+	if out := run(t, f.human.Dir, "ls-remote", "origin", "refs/heads/*"); strings.Contains(out, "workers") {
+		t.Fatal("heartbeat leaked into branches")
+	}
+	w.shutdown()
+}
+
+func TestTickOnlySyncsWhenOriginMoves(t *testing.T) {
+	f := newFixture(t)
+	w := f.worker("w", Config{Slots: 2})
+	w.Tick()
+	// A file a full pass would clean away tells us whether one ran.
+	marker := "queue/stray.txt"
+	os.MkdirAll(w.repo.abs("queue"), 0o755)
+	os.WriteFile(w.repo.abs(marker), nil, 0o644)
+	w.Tick()
+	if !w.repo.exists(marker) {
+		t.Fatal("full pass ran although origin had not moved")
+	}
+	id := f.add("say hi")
+	w.Tick()
+	if w.repo.exists(marker) || w.running[id] == nil {
+		t.Fatal("no full pass after origin moved")
+	}
+	waitFinish(t, w)
+}
+
+func TestDependentsGetUpstreamLogs(t *testing.T) {
+	f := newFixture(t)
+	a := f.add("first")
+	b := f.add("show needs", func(t *Task) { t.Needs = []string{a} })
+	w := f.worker("w", Config{})
+	w.Tick()
+	waitFinish(t, w)
+	w.Tick()
+	waitFinish(t, w)
+	if s := f.state(b); s != "done" {
+		t.Fatalf("%s is %s", b, s)
+	}
+	if log, _ := f.human.read("done/" + b + ".log"); !strings.Contains(string(log), a+".log: ran: first") {
+		t.Fatalf("log = %q", log)
+	}
+}
+
+func TestArchive(t *testing.T) {
+	f := newFixture(t)
+	old := f.add("old")
+	kept := f.add("still needed")
+	f.add("waits", func(t *Task) { t.Needs = []string{kept}; t.Requires = []string{"nobody-has-this"} })
+	w := f.worker("w", Config{Slots: 2})
+	w.Tick()
+	waitFinish(t, w)
+	waitFinish(t, w)
+	if n, err := archiveTasks(f.human, time.Hour, time.Now()); err != nil || n != 0 {
+		t.Fatalf("archived fresh tasks: %d %v", n, err)
+	}
+	if n, err := archiveTasks(f.human, time.Hour, time.Now().Add(2*time.Hour)); err != nil || n != 1 {
+		t.Fatalf("archived %d %v", n, err)
+	}
+	if f.state(old) != "" || f.human.exists("done/"+old+".log") || f.state(kept) != "done" {
+		t.Fatal("archive removed the wrong tasks")
+	}
+}
+
+func TestTxnRingsDoorbell(t *testing.T) {
+	var mu sync.Mutex
+	rings := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/topic" {
+			mu.Lock()
+			rings++
+			mu.Unlock()
+		}
+	}))
+	defer srv.Close()
+	f := newFixture(t)
+	run(t, f.human.Dir, "config", "cluster.notify", srv.URL+"/topic")
+	h, _ := openRepo(f.human.Dir)
+	addAs(t, h, "say hi")
+	mu.Lock()
+	defer mu.Unlock()
+	if rings != 1 {
+		t.Fatalf("rings = %d", rings)
+	}
+}
+
+func TestRelay(t *testing.T) {
+	srv := httptest.NewServer(&relay{})
+	defer srv.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	poke := make(chan struct{}, 1)
+	go listen(ctx, srv.URL+"/my-topic", poke)
+	deadline := time.After(10 * time.Second)
+	for {
+		ring(srv.URL + "/my-topic") // keep ringing until the listener has connected
+		select {
+		case <-poke:
+			goto other
+		case <-time.After(100 * time.Millisecond):
+		case <-deadline:
+			t.Fatal("listener never heard a ring")
+		}
+	}
+other:
+	ring(srv.URL + "/other-topic")
+	select {
+	case <-poke:
+		t.Fatal("heard another topic's ring")
+	case <-time.After(300 * time.Millisecond):
+	}
+	if resp, err := http.Post(srv.URL+"/../etc", "text/plain", nil); err == nil && resp.StatusCode == 200 {
+		t.Fatal("accepted a bad topic")
 	}
 }
 

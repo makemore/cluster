@@ -23,6 +23,7 @@ var validID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 type Repo struct {
 	Dir    string
 	Branch string
+	notify string // doorbell URL from `git config cluster.notify`; local, so pushers can't redirect it
 }
 
 func git(dir string, args ...string) (string, error) {
@@ -49,10 +50,55 @@ func openRepo(dir string) (*Repo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s is not a git clone on a branch: %w", abs, err)
 	}
-	return &Repo{Dir: abs, Branch: branch}, nil
+	notify, _ := git(abs, "config", "--get", "cluster.notify") // unset is fine
+	return &Repo{Dir: abs, Branch: branch, notify: notify}, nil
 }
 
 func (r *Repo) remote() string { return "origin/" + r.Branch }
+
+// remoteHead is the cheap change check: one round trip, no objects transferred.
+func (r *Repo) remoteHead() (string, error) {
+	out, err := r.git("ls-remote", "origin", "refs/heads/"+r.Branch)
+	sha, _, _ := strings.Cut(out, "\t")
+	return sha, err
+}
+
+// beat force-pushes a worker's status to refs/workers/<name>: off the main branch, so no history or races.
+func (r *Repo) beat(name, status string) error {
+	tree, err := r.git("mktree") // empty stdin: the empty tree
+	if err != nil {
+		return err
+	}
+	sha, err := r.git("commit-tree", tree, "-m", status)
+	if err != nil {
+		return err
+	}
+	_, err = r.git("push", "-q", "-f", "origin", sha+":refs/workers/"+name)
+	return err
+}
+
+func (r *Repo) unbeat(name string) error {
+	_, err := r.git("push", "-q", "origin", ":refs/workers/"+name)
+	return err
+}
+
+// workers returns the status each live worker last pushed.
+func (r *Repo) workers() ([]map[string]string, error) {
+	if _, err := r.git("fetch", "-q", "--prune", "origin", "+refs/workers/*:refs/workers/*"); err != nil {
+		return nil, err
+	}
+	out, err := r.git("for-each-ref", "refs/workers", "--format=%(contents)%00")
+	if err != nil {
+		return nil, err
+	}
+	var ws []map[string]string
+	for _, c := range strings.Split(out, "\x00") {
+		if f := parseFields(c); f["worker"] != "" {
+			ws = append(ws, f)
+		}
+	}
+	return ws, nil
+}
 
 func (r *Repo) hasRemote() bool {
 	_, err := r.git("rev-parse", "--verify", "-q", r.remote())
@@ -126,6 +172,7 @@ func (r *Repo) txn(apply func() (string, error)) (bool, error) {
 			return false, err
 		}
 		if _, pushErr = r.git("push", "-q", "origin", "HEAD:"+r.Branch); pushErr == nil {
+			ring(r.notify)
 			return true, nil
 		}
 		time.Sleep(rand.N(500 * time.Millisecond))
