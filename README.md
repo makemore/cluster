@@ -82,8 +82,8 @@ To retry a task, `git mv failed/<id>.md queue/` then commit and push.
 
 ## Add a machine
 
-1. Clone the coordination repo into a directory used **only** by the worker:
-   `git clone --filter=blob:none <repo> cluster-worker`. The worker resets this clone to origin on every
+1. Clone the coordination repo into a directory used **only** by cluster:
+   `git clone --filter=blob:none <repo> ~/cluster-worker`. The worker resets this clone to origin on every
    pass, and it refuses to start if the clone holds work of yours. `--filter=blob:none` keeps the first
    clone small however long the history gets.
 2. Write the config to `~/.config/cluster/worker.json` (on macOS
@@ -92,6 +92,7 @@ To retry a task, `git mv failed/<id>.md queue/` then commit and push.
 ```json
 {
   "name": "studio-mac",
+  "dir": "/Users/me/cluster-worker",
   "labels": ["gpu"],
   "slots": 2,
   "harness": {
@@ -99,11 +100,14 @@ To retry a task, `git mv failed/<id>.md queue/` then commit and push.
     "codex":  ["codex", "exec", "--full-auto", "{prompt}"],
     "aider":  ["aider", "--yes", "--message-file", "{prompt_file}"]
   },
-  "trusted_signers": "/home/me/.config/cluster/allowed_signers"
+  "trusted_signers": "/Users/me/.config/cluster/allowed_signers"
 }
 ```
 
-3. Run `cluster work` from inside that clone. To keep it running, use systemd, launchd or Task Scheduler.
+3. Run `cluster install`. From then on the worker starts at login and runs in the background, with a
+   status icon in the menu bar (macOS) or system tray (Windows, Linux). See below.
+
+Prefer to run it yourself? `cluster work` runs only the worker, in the foreground, in the current directory.
 
 Placeholders are `{prompt}`, `{prompt_file}` (use it for long prompts; Windows caps the length of a
 command line), `{task_id}` and `{workspace}`. The agent also gets the environment variables
@@ -114,6 +118,36 @@ labels automatically.
 Credentials stay on each machine: the harness's own login, and git access to the repos tasks name.
 Nothing secret goes in the coordination repo. Every minute, workers push a small status to
 `refs/workers/<name>`. That ref sits outside your branches, so it adds no history.
+
+## The app: health at a glance
+
+`cluster install` sets up `cluster app` to start at login and stay in the background on each OS:
+
+| | Starts at login with | Shows a status icon in | Logs |
+|---|---|---|---|
+| macOS | a launchd agent (restarted if it crashes) | the menu bar, with no Dock icon | `~/Library/Logs/cluster.log` |
+| Linux | a systemd user service (restarted if it crashes) | the system tray, on desktops with one | `journalctl --user -u cluster` |
+| Windows | the Run key, with no console window | the system tray | `%LocalAppData%\cluster\cluster.log` |
+
+The icon is green when all is well, amber when something needs a look (a worker has gone quiet, a task
+failed in the last day, or work is queued with no live workers), and red when the cluster can't be
+reached. Its menu shows a one-line summary, opens the dashboard and quits. Quitting hands this machine's
+running tasks back to the queue.
+
+The dashboard is a local page, at <http://localhost:7420> by default. It shows running and queued tasks,
+recent results, every worker and when it last checked in, and a feed of everything that happened. Click
+any task to read its prompt and log. It only listens on localhost. To reach it from elsewhere on your
+tailnet, set `"ui": "100.x.y.z:7420"`.
+
+**Just watching.** A config with no `harness` makes the app a viewer. It shows the same dashboard and
+icon, but never runs tasks or counts as a worker. It still needs its own `dir`.
+
+Notes:
+- `cluster uninstall` removes the autostart.
+- On Windows, re-run `cluster install` after upgrading, because it installs a copy of the binary.
+- On a Linux server, run `loginctl enable-linger` so the service runs without anyone logged in. Headless
+  machines simply have no icon.
+- The release binaries aren't code-signed yet, so macOS and Windows will warn the first time they run.
 
 ## Faster than polling
 
@@ -185,4 +219,5 @@ go test -race ./...
 ```
 
 The tests run real git against temporary bare repos. The test binary itself stands in for the agent.
-Pushing a `v*` tag builds and publishes the release binaries.
+Pushing a `v*` tag builds and publishes the release binaries. The macOS build uses cgo for the menu-bar
+icon, so `go install` on a Mac needs the Xcode command line tools.

@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cluster</title>
+<style>
+:root {
+  --bg: #f6f6f4; --surface: #ffffff; --border: #e6e4e0; --text: #1b1a18; --muted: #77736c; --faint: #f0efec;
+  --ok: #16a34a; --warn: #d97706; --down: #dc2626; --idle: #94a3b8; --accent: #2563eb;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d0d0f; --surface: #16161a; --border: #26262c; --text: #ededf0; --muted: #9b9ba6; --faint: #1d1d22;
+    --ok: #22c55e; --warn: #f59e0b; --down: #f87171; --idle: #64748b; --accent: #60a5fa;
+    color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+.wrap { max-width: 1180px; margin: 0 auto; padding: 20px 16px 48px; }
+header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 18px; }
+.brand { display: flex; align-items: center; gap: 10px; min-width: 0; max-width: 100%; }
+.brand b { font-size: 16px; letter-spacing: -.01em; }
+.brand .repo { color: var(--muted); font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.meta { color: var(--muted); font-size: 12px; display: flex; gap: 12px; flex-wrap: wrap; }
+.dot { width: 10px; height: 10px; border-radius: 50%; background: var(--idle); flex: none; }
+.dot.ok, .dot.live, .dot.done { background: var(--ok); }
+.dot.warn, .dot.silent { background: var(--warn); }
+.dot.down, .dot.failed { background: var(--down); }
+.dot.ok.big { box-shadow: 0 0 0 0 var(--ok); animation: pulse 2.4s infinite; }
+@keyframes pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 45%, transparent); } 70% { box-shadow: 0 0 0 8px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
+@media (prefers-reduced-motion: reduce) { .dot.ok.big { animation: none; } }
+
+.health { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; display: flex; gap: 14px; align-items: flex-start; margin-bottom: 14px; }
+.health .dot { width: 14px; height: 14px; margin-top: 5px; }
+.health h1 { margin: 0; font-size: 20px; letter-spacing: -.015em; }
+.health ul { margin: 6px 0 0; padding-left: 18px; color: var(--muted); }
+.health p { margin: 2px 0 0; color: var(--muted); }
+
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr)); gap: 10px; margin-bottom: 14px; }
+.stat { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+.stat .n { font-size: 26px; font-weight: 650; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+.stat .l { color: var(--muted); font-size: 12px; }
+.stat.bad .n { color: var(--down); }
+
+.grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
+@media (min-width: 920px) { .grid { grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); } }
+.col { display: grid; gap: 14px; align-content: start; min-width: 0; }
+section { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; min-width: 0; }
+section h2 { margin: 0; padding: 12px 14px; font-size: 13px; font-weight: 600; display: flex; justify-content: space-between; border-bottom: 1px solid var(--border); }
+section h2 span { color: var(--muted); font-weight: 500; font-variant-numeric: tabular-nums; }
+.rows { list-style: none; margin: 0; padding: 0; max-height: 420px; overflow: auto; }
+.rows li + li { border-top: 1px solid var(--border); }
+.row { display: flex; gap: 10px; align-items: center; padding: 9px 14px; width: 100%; text-align: left; background: none; border: 0; color: inherit; font: inherit; min-width: 0; }
+button.row { cursor: pointer; }
+button.row:hover, button.row:focus-visible { background: var(--faint); outline: none; }
+.main { flex: 1; min-width: 0; }
+.id { font-family: var(--mono); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
+.sub { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
+.side { color: var(--muted); font-size: 12px; white-space: nowrap; text-align: right; flex: none; }
+.chip { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--faint); border: 1px solid var(--border); color: var(--muted); margin-right: 4px; white-space: nowrap; }
+.chip.done { color: var(--ok); } .chip.failed { color: var(--down); } .chip.me { color: var(--accent); }
+.empty { padding: 18px 14px; color: var(--muted); font-size: 13px; }
+.empty code { font-family: var(--mono); font-size: 12px; background: var(--faint); padding: 1px 5px; border-radius: 5px; }
+.verb { font-weight: 600; }
+.verb.done { color: var(--ok); } .verb.failed, .verb.give { color: var(--down); } .verb.claim { color: var(--accent); }
+.lost { display: none; background: var(--down); color: #fff; border-radius: 10px; padding: 10px 14px; margin-bottom: 14px; }
+.lost.on { display: block; }
+
+dialog { border: 1px solid var(--border); border-radius: 14px; background: var(--surface); color: var(--text); padding: 0; width: min(860px, calc(100vw - 32px)); max-height: calc(100vh - 64px); }
+dialog::backdrop { background: rgb(0 0 0 / .45); }
+.dlg-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--border); position: sticky; top: 0; background: var(--surface); }
+.dlg-head button { background: none; border: 1px solid var(--border); color: inherit; border-radius: 8px; padding: 4px 10px; cursor: pointer; font: inherit; }
+.dlg-body { padding: 14px 16px 18px; }
+.dlg-body h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 14px 0 6px; }
+.dlg-body h3:first-child { margin-top: 0; }
+pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: var(--mono); font-size: 12px; background: var(--faint); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; max-height: 50vh; overflow: auto; }
+.prompt { white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand"><span class="dot big" id="hdot"></span><b>cluster</b><span class="repo" id="repo"></span></div>
+    <div class="meta"><span id="machine"></span><span id="updated"></span></div>
+  </header>
+  <div class="lost" id="lost" role="alert">Lost contact with the cluster app on this machine. Is it still running?</div>
+  <div class="health" aria-live="polite"><span class="dot" id="hdot2"></span><div><h1 id="htext">Starting…</h1><div id="hdetail"></div></div></div>
+  <div class="stats" id="stats"></div>
+  <div class="grid">
+    <div class="col">
+      <section><h2>Running <span id="nrun"></span></h2><ul class="rows" id="running"></ul></section>
+      <section><h2>Queue <span id="nqueue"></span></h2><ul class="rows" id="queue"></ul></section>
+      <section><h2>Recently finished <span></span></h2><ul class="rows" id="finished"></ul></section>
+    </div>
+    <div class="col">
+      <section><h2>Workers <span id="nworkers"></span></h2><ul class="rows" id="workers"></ul></section>
+      <section><h2>Activity <span></span></h2><ul class="rows" id="activity"></ul></section>
+    </div>
+  </div>
+</div>
+<dialog id="dlg" aria-labelledby="dlg-title">
+  <div class="dlg-head"><span class="id" id="dlg-title"></span><button id="dlg-close">Close</button></div>
+  <div class="dlg-body" id="dlg-body"></div>
+</dialog>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const set = t => t && !t.startsWith('0001');
+function ago(t) {
+  if (!set(t)) return '';
+  const s = Math.max(0, (Date.now() - Date.parse(t)) / 1000);
+  if (s < 45) return 'just now';
+  if (s < 3600) return Math.round(s / 60) + 'm ago';
+  if (s < 86400) return Math.round(s / 3600) + 'h ago';
+  return Math.round(s / 86400) + 'd ago';
+}
+const when = t => `<span data-t="${esc(t)}">${ago(t)}</span>`;
+const HEALTH = { starting: 'Starting…', ok: 'Healthy', warn: 'Needs attention', down: "Can't reach the cluster" };
+
+function list(el, items, row, empty) {
+  $(el).innerHTML = items && items.length ? items.map(i => '<li>' + row(i) + '</li>').join('') : `<li class="empty">${empty}</li>`;
+}
+const taskBtn = (t, side, extra = '') =>
+  `<button class="row" data-id="${esc(t.id)}"><span class="main"><span class="id">${esc(t.id)}</span>` +
+  `<span class="sub">${extra}${esc(t.prompt)}</span></span><span class="side">${side}</span></button>`;
+
+function render(s) {
+  const mine = new Set(s.mine || []);
+  for (const id of ['hdot', 'hdot2']) $(id).className = 'dot ' + s.health + (id === 'hdot' ? ' big' : '');
+  $('htext').textContent = HEALTH[s.health] || s.health;
+  const live = (s.workers || []).filter(w => w.status === 'live').length;
+  $('hdetail').innerHTML = s.problems && s.problems.length
+    ? '<ul>' + s.problems.map(p => '<li>' + esc(p) + '</li>').join('') + '</ul>'
+    : `<p>${s.running?.length || 0} running, ${s.queue?.length || 0} queued, ${live} worker${live === 1 ? '' : 's'} live.</p>`;
+  $('repo').textContent = s.cluster || '';
+  $('machine').textContent = s.working ? `this machine: ${s.machine} · ${mine.size}/${s.slots} busy` : `watching as ${s.machine}`;
+  $('updated').innerHTML = set(s.updated) ? 'checked ' + when(s.updated) : '';
+  document.title = (s.health === 'ok' ? '' : '● ') + 'cluster · ' + (HEALTH[s.health] || '');
+
+  const c = s.counts || {}, d = s.last24h || {};
+  $('stats').innerHTML = [
+    ['Running', c.running || 0], ['Queued', c.queue || 0], ['Workers live', live],
+    ['Done · 24h', d.done || 0], ['Failed · 24h', d.failed || 0, (d.failed || 0) > 0],
+  ].map(([l, n, bad]) => `<div class="stat${bad ? ' bad' : ''}"><div class="n">${n}</div><div class="l">${l}</div></div>`).join('');
+
+  $('nrun').textContent = s.running?.length || 0;
+  list('running', s.running, t => taskBtn(t,
+    `<span class="chip${mine.has(t.id) ? ' me' : ''}">${esc(t.worker)}</span>${t.attempt > 1 ? `<span class="chip">attempt ${t.attempt}</span>` : ''}started ${when(t.when)}`),
+    'Nothing running.');
+  $('nqueue').textContent = s.queue?.length || 0;
+  list('queue', s.queue, t => taskBtn(t, when(t.when),
+    `<span class="chip">${esc(t.harness)}</span>` + (t.requires || []).map(r => `<span class="chip">${esc(r)}</span>`).join('') +
+    (t.needs?.length ? `<span class="chip">after ${esc(t.needs.join(', '))}</span>` : '')),
+    'Queue is empty. Add work with <code>cluster add "…"</code>');
+  list('finished', s.finished, t => taskBtn(t, when(t.when), `<span class="chip ${esc(t.state)}">${esc(t.state)}</span>`),
+    'Nothing finished yet.');
+
+  $('nworkers').textContent = s.workers?.length || 0;
+  // This machine's own numbers are live; heartbeats from the others can be up to a minute old.
+  const busy = w => w.name === s.machine && s.working ? mine.size : (w.running || []).length;
+  list('workers', s.workers, w => `<div class="row"><span class="dot ${esc(w.status)}" title="${esc(w.status)}"></span><span class="main">` +
+    `<span class="id">${esc(w.name)}${w.name === s.machine && s.working ? ' <span class="chip me">this machine</span>' : ''}</span>` +
+    `<span class="sub">${(w.labels || []).map(l => `<span class="chip">${esc(l)}</span>`).join('')}</span></span>` +
+    `<span class="side">${busy(w)}/${esc(w.slots)} busy<br>${w.status === 'live' ? 'seen ' : esc(w.status) + ', seen '}${when(w.seen)}</span></div>`,
+    'No workers have checked in yet. Run <code>cluster install</code> on a machine to add one.');
+  list('activity', s.activity, e => {
+    const [verb, ...rest] = e.msg.split(' ');
+    return `<div class="row"><span class="main"><span class="sub" style="color:var(--text)"><span class="verb ${esc(verb)}">${esc(verb)}</span> ${esc(rest.join(' '))}</span>` +
+      `<span class="sub">${esc(e.author)}</span></span><span class="side">${when(e.at)}</span></div>`;
+  }, 'No activity yet.');
+}
+
+async function refresh() {
+  try {
+    const r = await fetch('/api/state', { cache: 'no-store' });
+    if (!r.ok) throw new Error(r.status);
+    render(await r.json());
+    $('lost').classList.remove('on');
+  } catch { $('lost').classList.add('on'); }
+}
+
+document.addEventListener('click', async e => {
+  const b = e.target.closest('button.row');
+  if (!b) return;
+  const id = b.dataset.id;
+  $('dlg-title').textContent = id;
+  $('dlg-body').innerHTML = '<p class="sub">Loading…</p>';
+  $('dlg').showModal();
+  try {
+    const t = await (await fetch('/api/task?id=' + encodeURIComponent(id))).json();
+    $('dlg-title').innerHTML = `${esc(id)} <span class="chip ${esc(t.state)}">${esc(t.state)}</span>`;
+    $('dlg-body').innerHTML = `<h3>Prompt</h3><pre class="prompt">${esc(t.prompt || '(unavailable)')}</pre>` +
+      (t.log ? `<h3>Log (last lines)</h3><pre>${esc(t.log)}</pre>` : '');
+    const pre = $('dlg-body').querySelector('pre:last-child'); if (pre) pre.scrollTop = pre.scrollHeight;
+  } catch { $('dlg-body').innerHTML = '<p class="sub">Could not load this task.</p>'; }
+});
+$('dlg-close').onclick = () => $('dlg').close();
+$('dlg').addEventListener('click', e => { if (e.target === $('dlg')) $('dlg').close(); });
+setInterval(() => document.querySelectorAll('[data-t]').forEach(el => el.textContent = ago(el.dataset.t)), 1000);
+setInterval(refresh, 3000);
+refresh();
+</script>
+</body>
+</html>

@@ -24,6 +24,8 @@ type Config struct {
 	Harness        map[string][]string `json:"harness"`
 	TrustedSigners string              `json:"trusted_signers"`
 	WorkDir        string              `json:"work_dir"`
+	Dir            string              `json:"dir"` // the clone to use (default: the current directory)
+	UI             string              `json:"ui"`  // dashboard address for `cluster app`
 }
 
 type result struct {
@@ -50,6 +52,9 @@ type Worker struct {
 	seen     string          // origin head at the end of the last full pass
 	lastRun  time.Time       // last full pass
 	lastBeat time.Time
+	// watchOnly: no harnesses, so follow the cluster without running tasks (the app on a viewer's machine).
+	watchOnly bool
+	onPass    func(err error) // called after every full pass, or with the error that stopped one
 }
 
 const (
@@ -76,9 +81,6 @@ func newWorker(repo *Repo, cfg Config) (*Worker, error) {
 	poll, err := time.ParseDuration(cfg.Poll)
 	if err != nil {
 		return nil, fmt.Errorf("bad poll %q: %w", cfg.Poll, err)
-	}
-	if len(cfg.Harness) == 0 {
-		return nil, errors.New("config has no harness entries; nothing could run")
 	}
 	for name, argv := range cfg.Harness {
 		if len(argv) == 0 {
@@ -109,23 +111,26 @@ func newWorker(repo *Repo, cfg Config) (*Worker, error) {
 		return nil, err
 	}
 	return &Worker{
-		cfg:     cfg,
-		repo:    repo,
-		poll:    poll,
-		running: map[string]context.CancelFunc{},
-		results: make(chan result, cfg.Slots),
-		trust:   map[string]bool{},
-		noted:   map[string]bool{},
-		poke:    make(chan struct{}, 1),
+		cfg:       cfg,
+		repo:      repo,
+		poll:      poll,
+		running:   map[string]context.CancelFunc{},
+		results:   make(chan result, cfg.Slots),
+		trust:     map[string]bool{},
+		noted:     map[string]bool{},
+		poke:      make(chan struct{}, 1),
+		watchOnly: len(cfg.Harness) == 0,
 	}, nil
 }
 
 func (w *Worker) Run(ctx context.Context) error {
-	if w.cfg.TrustedSigners == "" {
+	if w.cfg.TrustedSigners == "" && !w.watchOnly {
 		log.Printf("warning: no trusted_signers set, so this worker runs every task anyone with push access adds")
 	}
-	if err := w.recover(); err != nil {
-		return err
+	if !w.watchOnly {
+		if err := w.recover(); err != nil {
+			return err
+		}
 	}
 	if w.repo.notify != "" {
 		go listen(ctx, w.repo.notify, w.poke)
@@ -133,6 +138,9 @@ func (w *Worker) Run(ctx context.Context) error {
 	for {
 		if err := w.Tick(); err != nil {
 			log.Print(err)
+			if w.onPass != nil {
+				w.onPass(err)
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -150,7 +158,9 @@ func (w *Worker) Run(ctx context.Context) error {
 // Most ticks are one ls-remote; the full pass (fetch, reset, scan) runs only when origin moved.
 func (w *Worker) Tick() error {
 	w.flush()
-	w.heartbeat()
+	if !w.watchOnly {
+		w.heartbeat()
+	}
 	if head, err := w.repo.remoteHead(); err == nil && head == w.seen && time.Since(w.lastRun) < fullPassEvery {
 		return nil
 	}
@@ -163,7 +173,7 @@ func (w *Worker) Tick() error {
 			cancel()
 		}
 	}
-	for len(w.running) < w.cfg.Slots {
+	for !w.watchOnly && len(w.running) < w.cfg.Slots {
 		t, err := w.claimNext()
 		if err != nil {
 			return err
@@ -175,6 +185,9 @@ func (w *Worker) Tick() error {
 		w.start(*t, w.needLogs(*t))
 	}
 	w.seen, _ = w.repo.git("rev-parse", "HEAD")
+	if w.onPass != nil {
+		w.onPass(nil)
+	}
 	return nil
 }
 
@@ -575,6 +588,9 @@ func (w *Worker) shutdown() error {
 		delete(w.running, r.id)
 	}
 	w.flush()
+	if w.watchOnly {
+		return nil
+	}
 	if err := w.repo.unbeat(w.cfg.Name); err != nil {
 		log.Printf("heartbeat: %v", err)
 	}

@@ -2,6 +2,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"flag"
@@ -35,6 +36,10 @@ Run inside a clone of your coordination repo:
   cluster archive [-older 168h]       remove old finished tasks from the tree (history keeps them)
   cluster work [-config path]         run a worker (use a clone dedicated to it)
   cluster relay [-addr :8080]         run a doorbell server (see README: Faster than polling)
+
+  cluster app [-config path]          worker + dashboard + tray icon (config needs "dir")
+  cluster install [-config path]      start cluster app at login, in the background
+  cluster uninstall                   undo install
 `
 
 func main() {
@@ -58,6 +63,12 @@ func main() {
 		err = cmdRelay(os.Args[2:])
 	case "work":
 		err = cmdWork(os.Args[2:])
+	case "app":
+		err = cmdApp(os.Args[2:])
+	case "install":
+		err = cmdInstall(os.Args[2:])
+	case "uninstall":
+		err = cmdUninstall()
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
@@ -215,26 +226,18 @@ func cancelTask(r *Repo, id string) error {
 
 func cmdWork(args []string) error {
 	fs := flag.NewFlagSet("work", flag.ContinueOnError)
-	def := ""
-	if dir, err := os.UserConfigDir(); err == nil {
-		def = filepath.Join(dir, "cluster", "worker.json")
-	}
-	path := fs.String("config", def, "worker config file")
+	path := fs.String("config", defaultConfigPath(), "worker config file")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	f, err := os.Open(*path)
+	cfg, err := loadConfig(*path)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	var cfg Config
-	dec := json.NewDecoder(f)
-	dec.DisallowUnknownFields() // a typo'd key like "trusted_signer" must not silently disable trust
-	if err := dec.Decode(&cfg); err != nil {
-		return fmt.Errorf("%s: %w", *path, err)
+	if len(cfg.Harness) == 0 {
+		return fmt.Errorf("%s has no harness entries; nothing could run", *path)
 	}
-	r, err := openRepo(".")
+	r, err := openRepo(cmp.Or(cfg.Dir, "."))
 	if err != nil {
 		return err
 	}
@@ -246,6 +249,29 @@ func cmdWork(args []string) error {
 	defer stop()
 	fmt.Fprintf(os.Stderr, "cluster: worker %s, labels %v, %d slot(s), polling every %s\n", w.cfg.Name, w.cfg.Labels, w.cfg.Slots, w.poll)
 	return w.Run(ctx)
+}
+
+func defaultConfigPath() string {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "worker.json"
+	}
+	return filepath.Join(dir, "cluster", "worker.json")
+}
+
+func loadConfig(path string) (Config, error) {
+	var cfg Config
+	f, err := os.Open(path)
+	if err != nil {
+		return cfg, err
+	}
+	defer f.Close()
+	dec := json.NewDecoder(f)
+	dec.DisallowUnknownFields() // a typo'd key like "trusted_signer" must not silently disable trust
+	if err := dec.Decode(&cfg); err != nil {
+		return cfg, fmt.Errorf("%s: %w", path, err)
+	}
+	return cfg, nil
 }
 
 func cmdWorkers() error {
@@ -295,18 +321,9 @@ func archiveTasks(r *Repo, age time.Duration, now time.Time) (int, error) {
 	n := 0
 	_, err := r.txn(func() (string, error) {
 		n = 0
-		out, err := r.git(append([]string{"log", "--format=%x00%ct", "--name-only", "--"}, finished...)...)
+		changed, err := r.lastChanged(0, finished...)
 		if err != nil {
 			return "", err
-		}
-		changed := map[string]int64{} // path -> when it last changed (log runs newest first)
-		var ts int64
-		for _, l := range lines(out) {
-			if t, ok := strings.CutPrefix(l, "\x00"); ok {
-				ts, _ = strconv.ParseInt(t, 10, 64)
-			} else if _, ok := changed[l]; !ok {
-				changed[l] = ts
-			}
 		}
 		needed := map[string]bool{}
 		for _, d := range []string{"queue", "running"} {
@@ -323,7 +340,7 @@ func archiveTasks(r *Repo, age time.Duration, now time.Time) (int, error) {
 		for _, d := range finished {
 			for _, id := range r.list(d) {
 				at, ok := changed[d+"/"+id+".md"]
-				if !ok || needed[id] || now.Sub(time.Unix(at, 0)) < age {
+				if !ok || needed[id] || now.Sub(at) < age {
 					continue
 				}
 				for _, p := range []string{d + "/" + id + ".md", d + "/" + id + ".log"} {

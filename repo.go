@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -242,6 +243,29 @@ func (r *Repo) lease(id string) (Lease, error) {
 		return Lease{}, err
 	}
 	return parseLease(data)
+}
+
+// lastChanged maps each file under dirs to when a commit last touched it, looking at most limit commits back (0: all).
+func (r *Repo) lastChanged(limit int, dirs ...string) (map[string]time.Time, error) {
+	args := []string{"log", "--format=%x00%ct", "--name-only"}
+	if limit > 0 {
+		args = append(args, "-n", strconv.Itoa(limit))
+	}
+	out, err := r.git(append(append(args, "HEAD", "--"), dirs...)...)
+	if err != nil {
+		return nil, err
+	}
+	changed := map[string]time.Time{}
+	var at time.Time
+	for _, l := range lines(out) {
+		if ts, ok := strings.CutPrefix(l, "\x00"); ok {
+			n, _ := strconv.ParseInt(ts, 10, 64)
+			at = time.Unix(n, 0)
+		} else if _, seen := changed[l]; !seen { // log runs newest first
+			changed[l] = at
+		}
+	}
+	return changed, nil
 }
 
 func lines(s string) []string {
